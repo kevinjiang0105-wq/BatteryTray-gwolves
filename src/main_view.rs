@@ -76,8 +76,14 @@ impl MainView {
         view.ui.set_connected_devices(ModelRc::from(view.connected.clone()));
         view.ui.set_offline_devices(ModelRc::from(view.offline.clone()));
         view.ui.set_hidden_devices(ModelRc::from(view.hidden.clone()));
-        view.ui.set_version_text(format!("BatteryTray {}", Version::current()).into());
+        view.ui.set_version_text(format!("BatteryTray {} · G-Wolves", Version::current()).into());
         connect(&view.ui);
+        view.refresh_gwolves(
+            crate::providers::oem_mouse::cached_gwolves_state(),
+            app.gwolves_busy,
+            &app.gwolves_status,
+            app.gwolves_status_error,
+        );
         view._clock.start(slint::TimerMode::Repeated, Duration::from_secs(15), || {
             with_app(|app| app.refresh_main());
         });
@@ -313,6 +319,24 @@ impl MainView {
         self.ui.set_banner_button_visible(v.banner_button_visible);
         self.ui.set_update_status(v.status.into());
     }
+
+    pub fn refresh_gwolves(
+        &self,
+        state: Option<crate::providers::oem_mouse::GwolvesControlState>,
+        busy: bool,
+        status: &str,
+        status_error: bool,
+    ) {
+        let gw = self.ui.global::<gui::GwolvesCtrl>();
+        if let Some(s) = state {
+            gw.set_known(true);
+            gw.set_competitive(s.competitive);
+            gw.set_polling_rate_hz(s.polling_rate_hz);
+        }
+        gw.set_busy(busy);
+        gw.set_status_text(status.into());
+        gw.set_status_error(status_error);
+    }
 }
 
 /// Brings a block of the list up to date row by row: a row that stays keeps its element (an open menu's anchor, a
@@ -546,6 +570,14 @@ fn connect(ui: &MainWindow) {
     });
     ui.on_device_levels_reset(|id| {
         with_app(|a| a.edit(|s| s.reset_device_levels(&id)));
+    });
+
+    let gw = ui.global::<gui::GwolvesCtrl>();
+    gw.on_toggle_competitive(|on| {
+        with_app(|a| a.set_gwolves_competitive(on));
+    });
+    gw.on_set_polling_rate(|hz| {
+        with_app(|a| a.set_gwolves_polling_rate(hz));
     });
 
     // Closing drops the window and everything it holds; it is built again the next time it opens. What is open in

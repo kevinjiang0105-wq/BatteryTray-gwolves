@@ -398,6 +398,11 @@ static STRINGS: &[(&str, &str, &str, &str)] = &[
     ("d.budRight", "правый {0}%", "right {0}%", "右耳 {0}%"),
     ("d.case", "кейс {0}%", "case {0}%", "充电盒 {0}%"),
     ("d.mainPart", "основной {0}%", "main {0}%", "主设备 {0}%"),
+    // G-Wolves RS quick controls
+    ("gwolves.competitive", "Режим соревнований", "Competitive mode", "竞技模式"),
+    ("gwolves.polling", "Частота опроса", "Polling rate", "回报率"),
+    ("gwolves.asleep", "Мышь спит — подвиньте её и повторите", "Mouse is asleep — move it and try again", "鼠标未唤醒，移动后再试"),
+    ("gwolves.saved", "Сохранено", "Applied", "已生效"),
 ];
 
 /// macOS: the texts that speak of Windows, in the words of a Mac, and the texts only the Mac app has.

@@ -34,15 +34,34 @@ use crate::log;
 use crate::reading::{DeviceKind, DeviceReading};
 use crate::sys;
 use std::collections::HashSet;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const REQUEST_ID: u8 = 0x08;
 const LINK_COMMAND: u8 = 0x03;
 const POWER_COMMAND: u8 = 0x04;
+const EEPROM_WRITE_COMMAND: u8 = 0x07;
+const EEPROM_READ_COMMAND: u8 = 0x08;
 const FRAME_LENGTH: usize = 17;
 const COMMAND_PAGE: u16 = 0xFF02;
 const ARESON_REPLY_PAGE: u16 = 0xFF01;
 const TIMEOUT_MS: u64 = 800;
+
+pub const GWOLVES_RS_ID: &str = "gwolves:3854";
+const GWOLVES_RS_VID: u16 = 0x33E4;
+const GWOLVES_RS_PID: u16 = 0x3854;
+const ADDR_POLLING_RATE: u16 = 0x0000;
+const ADDR_COMPETITIVE_MODE: u16 = 0x00E1;
+
+/// Serializes HID exchanges on CompX/Areson collections so manual mouse control writes never collide with battery polls.
+static COMPX_IO_LOCK: Mutex<()> = Mutex::new(());
+static GWOLVES_STATE: Mutex<Option<GwolvesControlState>> = Mutex::new(None);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GwolvesControlState {
+    pub competitive: bool,
+    pub polling_rate_hz: i32,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Transport {
@@ -381,20 +400,19 @@ impl Channel {
         Ok(Self { transport, writer, reader: Some(reader) })
     }
 
-    /// Sends a command with no data and returns its reply; None when it wasn't taken or nothing answered.
-    fn ask(&self, command: u8, trace: &mut Vec<String>) -> sys::Result<Option<Vec<u8>>> {
-        let request = frame(REQUEST_ID, command);
+    /// Sends a raw 17-byte request frame and returns its reply; None when not taken or nothing answered.
+    fn send_frame(&self, request: &[u8], command: u8, trace: &mut Vec<String>) -> sys::Result<Option<Vec<u8>>> {
         let reader = self.reader.as_ref().unwrap_or(&self.writer);
         reader.flush();
         if self.transport == Transport::Output {
-            trace.push(format!("> {}", hex(&request)));
-            if !self.writer.write(&request, TIMEOUT_MS as u32)? {
+            trace.push(format!("> {}", hex(request)));
+            if !self.writer.write(request, TIMEOUT_MS as u32)? {
                 trace.push("(not sent)".into());
                 return Ok(None);
             }
         } else {
             let mut feature = vec![0u8; self.writer.info.feature_length.max(FRAME_LENGTH)];
-            feature[..FRAME_LENGTH].copy_from_slice(&request);
+            feature[..FRAME_LENGTH].copy_from_slice(request);
             trace.push(format!("feature > {}", hex(&feature)));
             if !self.writer.set_feature(&feature) {
                 trace.push("(not taken)".into());
@@ -403,10 +421,17 @@ impl Channel {
         }
         receive(reader, command, trace)
     }
+
+    /// Sends a command with no data and returns its reply; None when it wasn't taken or nothing answered.
+    fn ask(&self, command: u8, trace: &mut Vec<String>) -> sys::Result<Option<Vec<u8>>> {
+        let request = frame(REQUEST_ID, command);
+        self.send_frame(&request, command, trace)
+    }
 }
 
 /// Asks for the battery; None when the mouse didn't answer, isn't there or the reply says nothing about it.
 fn query(model: &Model, send: &HidInfo, listen: &HidInfo, trace: &mut Vec<String>) -> sys::Result<Option<Battery>> {
+    let _guard = COMPX_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let channel = Channel::open(model.transport, send, listen)?;
     if model.link == Link::Ask && channel.ask(LINK_COMMAND, trace)?.and_then(|r| linked(&r)) == Some(false) {
         return Ok(None);
@@ -421,7 +446,158 @@ fn query(model: &Model, send: &HidInfo, listen: &HidInfo, trace: &mut Vec<String
     {
         return Ok(None);
     }
+    if model.key == GWOLVES_RS_ID {
+        let mut ctrl_trace = Vec::new();
+        if let Some(state) = read_gwolves_on_channel(&channel, &mut ctrl_trace) {
+            store_gwolves_state(state);
+        }
+    }
     Ok(Some(battery))
+}
+
+fn store_gwolves_state(state: GwolvesControlState) {
+    *GWOLVES_STATE.lock().unwrap_or_else(|e| e.into_inner()) = Some(state);
+}
+
+pub fn cached_gwolves_state() -> Option<GwolvesControlState> {
+    *GWOLVES_STATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn polling_rate_to_byte(hz: i32) -> Option<u8> {
+    match hz {
+        125 => Some(0x08),
+        250 => Some(0x04),
+        500 => Some(0x02),
+        1000 => Some(0x01),
+        2000 => Some(0x10),
+        4000 => Some(0x20),
+        8000 => Some(0x40),
+        _ => None,
+    }
+}
+
+pub fn byte_to_polling_rate(byte: u8) -> Option<i32> {
+    match byte {
+        0x08 => Some(125),
+        0x04 => Some(250),
+        0x02 => Some(500),
+        0x01 => Some(1000),
+        0x10 => Some(2000),
+        0x20 => Some(4000),
+        0x40 => Some(8000),
+        _ => None,
+    }
+}
+
+fn eeprom_read_frame(addr: u16, len: u8) -> Vec<u8> {
+    let mut f = vec![0u8; FRAME_LENGTH];
+    f[0] = REQUEST_ID;
+    f[1] = EEPROM_READ_COMMAND;
+    f[3] = (addr >> 8) as u8;
+    f[4] = (addr & 0xFF) as u8;
+    f[5] = len;
+    f[FRAME_LENGTH - 1] = checksum(&f);
+    f
+}
+
+fn eeprom_write_value_frame(addr: u16, val: u8) -> Vec<u8> {
+    let mut f = vec![0u8; FRAME_LENGTH];
+    f[0] = REQUEST_ID;
+    f[1] = EEPROM_WRITE_COMMAND;
+    f[3] = (addr >> 8) as u8;
+    f[4] = (addr & 0xFF) as u8;
+    f[5] = 2;
+    f[6] = val;
+    f[7] = 0x55u8.wrapping_sub(val);
+    f[FRAME_LENGTH - 1] = checksum(&f);
+    f
+}
+
+fn parse_eeprom_byte(r: &[u8]) -> Option<u8> {
+    if r.len() < FRAME_LENGTH || r[2] != 0x00 || r[5] < 2 {
+        return None;
+    }
+    if r[6].wrapping_add(r[7]) != 0x55 {
+        return None;
+    }
+    Some(r[6])
+}
+
+fn open_gwolves_channel() -> Option<Channel> {
+    let collections = hid::enumerate(|v, p| v == GWOLVES_RS_VID && p == GWOLVES_RS_PID);
+    let (Some(send), Some(listen)) = channels(Transport::Output, &collections) else {
+        return None;
+    };
+    Channel::open(Transport::Output, send, listen).ok()
+}
+
+fn read_gwolves_on_channel(channel: &Channel, trace: &mut Vec<String>) -> Option<GwolvesControlState> {
+    let comp_req = eeprom_read_frame(ADDR_COMPETITIVE_MODE, 2);
+    let comp_resp = channel.send_frame(&comp_req, EEPROM_READ_COMMAND, trace).ok().flatten()?;
+    let comp_val = parse_eeprom_byte(&comp_resp)?;
+
+    let rate_req = eeprom_read_frame(ADDR_POLLING_RATE, 2);
+    let rate_resp = channel.send_frame(&rate_req, EEPROM_READ_COMMAND, trace).ok().flatten()?;
+    let rate_val = parse_eeprom_byte(&rate_resp)?;
+    let polling_rate_hz = byte_to_polling_rate(rate_val).unwrap_or(1000);
+
+    Some(GwolvesControlState { competitive: comp_val == 1, polling_rate_hz })
+}
+
+pub fn read_gwolves_state() -> Option<GwolvesControlState> {
+    let _guard = COMPX_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let channel = open_gwolves_channel()?;
+    let mut trace = Vec::new();
+    let state = read_gwolves_on_channel(&channel, &mut trace)?;
+    store_gwolves_state(state);
+    Some(state)
+}
+
+pub fn set_gwolves_competitive(on: bool) -> Result<GwolvesControlState, ()> {
+    let _guard = COMPX_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let channel = open_gwolves_channel().ok_or(())?;
+    let mut trace = Vec::new();
+    let req = eeprom_write_value_frame(ADDR_COMPETITIVE_MODE, u8::from(on));
+    let resp = channel.send_frame(&req, EEPROM_WRITE_COMMAND, &mut trace).ok().flatten().ok_or(())?;
+    if resp[2] != 0x00 {
+        return Err(());
+    }
+    std::thread::sleep(Duration::from_millis(35));
+    let state = read_gwolves_on_channel(&channel, &mut trace).unwrap_or_else(|| {
+        let prev = cached_gwolves_state().unwrap_or(GwolvesControlState { competitive: on, polling_rate_hz: 1000 });
+        GwolvesControlState { competitive: on, ..prev }
+    });
+    store_gwolves_state(state);
+    log::write(&format!(
+        "G-Wolves RS: competitive={} polling={}Hz",
+        if state.competitive { "on" } else { "off" },
+        state.polling_rate_hz
+    ));
+    Ok(state)
+}
+
+pub fn set_gwolves_polling_rate(hz: i32) -> Result<GwolvesControlState, ()> {
+    let code = polling_rate_to_byte(hz).ok_or(())?;
+    let _guard = COMPX_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let channel = open_gwolves_channel().ok_or(())?;
+    let mut trace = Vec::new();
+    let req = eeprom_write_value_frame(ADDR_POLLING_RATE, code);
+    let resp = channel.send_frame(&req, EEPROM_WRITE_COMMAND, &mut trace).ok().flatten().ok_or(())?;
+    if resp[2] != 0x00 {
+        return Err(());
+    }
+    std::thread::sleep(Duration::from_millis(35));
+    let state = read_gwolves_on_channel(&channel, &mut trace).unwrap_or_else(|| {
+        let prev = cached_gwolves_state().unwrap_or(GwolvesControlState { competitive: false, polling_rate_hz: hz });
+        GwolvesControlState { polling_rate_hz: hz, ..prev }
+    });
+    store_gwolves_state(state);
+    log::write(&format!(
+        "G-Wolves RS: polling={}Hz competitive={}",
+        state.polling_rate_hz,
+        if state.competitive { "on" } else { "off" }
+    ));
+    Ok(state)
 }
 
 /// Waits for the reply to a command; other reports (DPI and profile button events, command 0A) are skipped.
@@ -774,5 +950,22 @@ mod tests {
     fn fa4a_reads_in_tens_fa7c_in_percent() {
         assert_eq!(model(0x25A7, 0xFA4A).map(|m| m.step), Some(10));
         assert_eq!(model(0x25A7, 0xFA7C).map(|m| m.step), Some(1));
+    }
+
+    #[test]
+    fn gwolves_eeprom_frames_and_polling_rates() {
+        let read_comp = eeprom_read_frame(ADDR_COMPETITIVE_MODE, 2);
+        assert_eq!(read_comp.len(), 17);
+        assert_eq!(read_comp[..6], [0x08, 0x08, 0x00, 0x00, 0xE1, 0x02]);
+        assert_eq!(read_comp.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0x55);
+
+        let write_on = eeprom_write_value_frame(ADDR_COMPETITIVE_MODE, 1);
+        assert_eq!(write_on[..8], [0x08, 0x07, 0x00, 0x00, 0xE1, 0x02, 0x01, 0x54]);
+        assert_eq!(write_on.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0x55);
+
+        for &(hz, byte) in &[(125, 0x08), (250, 0x04), (500, 0x02), (1000, 0x01), (2000, 0x10), (4000, 0x20), (8000, 0x40)] {
+            assert_eq!(polling_rate_to_byte(hz), Some(byte));
+            assert_eq!(byte_to_polling_rate(byte), Some(hz));
+        }
     }
 }

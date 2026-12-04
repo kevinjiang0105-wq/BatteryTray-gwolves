@@ -266,6 +266,10 @@ pub struct App {
     pub sound_playing: Option<sounds::Event>,
     /// The sound for which a file was picked that the app couldn't take; said under its row until the next choice
     pub sound_refused: Option<sounds::Event>,
+    pub gwolves_busy: bool,
+    pub gwolves_status: String,
+    pub gwolves_status_error: bool,
+    gwolves_status_timer: slint::Timer,
     stopping: bool,
 }
 
@@ -305,7 +309,8 @@ impl App {
             }
         });
         let (sender, update_events) = channel();
-        let updates = UpdateService::start(settings.auto_update, move |event| {
+        // Custom G-Wolves build: disable background auto-update so official releases do not overwrite this binary.
+        let updates = UpdateService::start(false, move |event| {
             let _ = sender.send(event);
             later(|app| app.on_update_events());
         });
@@ -346,6 +351,10 @@ impl App {
             sound_timer: slint::Timer::default(),
             sound_playing: None,
             sound_refused: None,
+            gwolves_busy: false,
+            gwolves_status: String::new(),
+            gwolves_status_error: false,
+            gwolves_status_timer: slint::Timer::default(),
             stopping: false,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -429,6 +438,7 @@ impl App {
         }
         // A name that was being typed is dropped with the rest, and the list may have held its device back
         self.refresh_main();
+        self.sync_gwolves_async();
         if let Some(view) = &self.main {
             gui::show_and_activate(&view.ui);
         }
@@ -454,8 +464,15 @@ impl App {
     }
 
     pub fn refresh_main(&mut self) {
+        let rows = self.rows();
         if let Some(view) = &self.main {
-            view.refresh(&self.rows(), &self.settings);
+            view.refresh(&rows, &self.settings);
+            view.refresh_gwolves(
+                providers::oem_mouse::cached_gwolves_state(),
+                self.gwolves_busy,
+                &self.gwolves_status,
+                self.gwolves_status_error,
+            );
         }
     }
 
@@ -463,6 +480,95 @@ impl App {
         if let Some(m) = &self.monitor {
             m.refresh_now();
         }
+        self.sync_gwolves_async();
+    }
+
+    fn refresh_gwolves_ui(&self) {
+        if let Some(view) = &self.main {
+            view.refresh_gwolves(
+                providers::oem_mouse::cached_gwolves_state(),
+                self.gwolves_busy,
+                &self.gwolves_status,
+                self.gwolves_status_error,
+            );
+        }
+    }
+
+    fn set_gwolves_flash_status(&mut self, text: String, error: bool, millis: u64) {
+        self.gwolves_status = text;
+        self.gwolves_status_error = error;
+        self.refresh_gwolves_ui();
+        self.gwolves_status_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(millis), || {
+            with_app(|app| {
+                app.gwolves_status.clear();
+                app.gwolves_status_error = false;
+                app.refresh_gwolves_ui();
+            });
+        });
+    }
+
+    fn sync_gwolves_async(&mut self) {
+        if self.gwolves_busy {
+            return;
+        }
+        std::thread::spawn(|| {
+            let state = providers::oem_mouse::read_gwolves_state();
+            later(move |app| {
+                if state.is_some() {
+                    let was_offline = app
+                        .rows()
+                        .iter()
+                        .find(|r| r.id == providers::oem_mouse::GWOLVES_RS_ID)
+                        .is_some_and(|r| !r.online());
+                    app.refresh_gwolves_ui();
+                    if was_offline {
+                        if let Some(m) = &app.monitor {
+                            m.refresh_now();
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    pub fn set_gwolves_competitive(&mut self, on: bool) {
+        if self.gwolves_busy {
+            return;
+        }
+        self.gwolves_busy = true;
+        self.gwolves_status.clear();
+        self.gwolves_status_error = false;
+        self.refresh_gwolves_ui();
+        std::thread::spawn(move || {
+            let result = providers::oem_mouse::set_gwolves_competitive(on);
+            later(move |app| {
+                app.gwolves_busy = false;
+                match result {
+                    Ok(_) => app.set_gwolves_flash_status(t("gwolves.saved"), false, 1800),
+                    Err(()) => app.set_gwolves_flash_status(t("gwolves.asleep"), true, 3000),
+                }
+            });
+        });
+    }
+
+    pub fn set_gwolves_polling_rate(&mut self, hz: i32) {
+        if self.gwolves_busy {
+            return;
+        }
+        self.gwolves_busy = true;
+        self.gwolves_status.clear();
+        self.gwolves_status_error = false;
+        self.refresh_gwolves_ui();
+        std::thread::spawn(move || {
+            let result = providers::oem_mouse::set_gwolves_polling_rate(hz);
+            later(move |app| {
+                app.gwolves_busy = false;
+                match result {
+                    Ok(_) => app.set_gwolves_flash_status(t("gwolves.saved"), false, 1800),
+                    Err(()) => app.set_gwolves_flash_status(t("gwolves.asleep"), true, 3000),
+                }
+            });
+        });
     }
 
     /// An automatic update waits while a window of the app is open, so it never vanishes from under the user.
@@ -488,7 +594,7 @@ impl App {
     fn settings_changed(&mut self) {
         self.save_later();
         if let Some(u) = &self.updates {
-            u.set_auto_update(self.settings.auto_update);
+            u.set_auto_update(false);
         }
         self.update_tray();
         self.overlay.apply_settings(&self.settings);
