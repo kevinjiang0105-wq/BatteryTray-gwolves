@@ -36,9 +36,9 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, ChangeWindowMessageFilterEx, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    FindWindowExW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, ASFW_ANY, HWND_MESSAGE, MSGFLT_ALLOW,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_DEVICECHANGE, WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP,
-    WM_RBUTTONUP, WNDCLASSEXW,
+    FindWindowExW, PostMessageW, RegisterClassExW, RegisterWindowMessageW, SetForegroundWindow, ASFW_ANY,
+    HWND_MESSAGE, MSGFLT_ALLOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CONTEXTMENU, WM_DEVICECHANGE,
+    WM_ENDSESSION, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSEXW,
 };
 
 const WM_APP_TRAY: u32 = WM_APP + 2;
@@ -1504,7 +1504,12 @@ fn create_windows() -> windows::core::Result<(HWND, HWND)> {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_APP_TRAY => match lparam.0 as u32 {
-            WM_LBUTTONUP => later(|app| app.open_from_tray()),
+            WM_LBUTTONUP => {
+                // Claim foreground while Explorer's tray-click activation token is still valid so the
+                // main window opens focused and immediately receives Focused(false) when clicking away.
+                let _ = SetForegroundWindow(hwnd);
+                later(|app| app.open_from_tray());
+            }
             WM_RBUTTONUP | WM_CONTEXTMENU => {
                 let chosen = tray::show_menu(hwnd, false);
                 later(move |app| app.menu_chosen(chosen));

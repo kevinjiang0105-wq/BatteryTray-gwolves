@@ -427,26 +427,46 @@ unsafe fn work_area(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> RECT {
     }
 }
 
+/// Brings a shown window to the foreground, attaching to the current foreground thread if Windows' focus lock
+/// would otherwise leave the window unfocused after a tray or taskbar-strip click.
+fn force_foreground(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, GetWindowThreadProcessId, SetForegroundWindow,
+    };
+    unsafe {
+        if SetForegroundWindow(hwnd).as_bool() && GetForegroundWindow() == hwnd {
+            return;
+        }
+        let fg = GetForegroundWindow();
+        let fg_tid = if fg.is_invalid() { 0 } else { GetWindowThreadProcessId(fg, None) };
+        let cur_tid = GetCurrentThreadId();
+        let attached = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
 /// Opens a component's window and brings it to the front (the app was asked to by a click or a second launch).
 pub fn show_and_activate<C: ComponentHandle + 'static>(component: &C) {
     let _ = component.show();
     component.window().set_minimized(false);
     if let Some(hwnd) = hwnd(component.window()) {
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
-        }
-    } else {
-        let weak = component.as_weak();
-        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-            if let Some(c) = weak.upgrade() {
-                if let Some(hwnd) = hwnd(c.window()) {
-                    unsafe {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
-                    }
+        force_foreground(hwnd);
+    }
+    let weak = component.as_weak();
+    slint::Timer::single_shot(std::time::Duration::from_millis(30), move || {
+        if let Some(c) = weak.upgrade() {
+            if let Some(hwnd) = hwnd(c.window()) {
+                if unsafe { GetForegroundWindow() } != hwnd {
+                    force_foreground(hwnd);
                 }
             }
-        });
-    }
+        }
+    });
 }
 
 #[cfg(test)]
