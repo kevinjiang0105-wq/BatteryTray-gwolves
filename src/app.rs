@@ -270,6 +270,10 @@ pub struct App {
     pub gwolves_status: String,
     pub gwolves_status_error: bool,
     gwolves_status_timer: slint::Timer,
+    pub fuzzy_busy: bool,
+    pub fuzzy_status: String,
+    pub fuzzy_status_error: bool,
+    fuzzy_status_timer: slint::Timer,
     stopping: bool,
 }
 
@@ -309,8 +313,7 @@ impl App {
             }
         });
         let (sender, update_events) = channel();
-        // Custom G-Wolves build: disable background auto-update so official releases do not overwrite this binary.
-        let updates = UpdateService::start(false, move |event| {
+        let updates = UpdateService::start(settings.auto_update, move |event| {
             let _ = sender.send(event);
             later(|app| app.on_update_events());
         });
@@ -355,6 +358,10 @@ impl App {
             gwolves_status: String::new(),
             gwolves_status_error: false,
             gwolves_status_timer: slint::Timer::default(),
+            fuzzy_busy: false,
+            fuzzy_status: String::new(),
+            fuzzy_status_error: false,
+            fuzzy_status_timer: slint::Timer::default(),
             stopping: false,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -364,6 +371,7 @@ impl App {
                 with_app(|app| app.evaluate_alerts());
             });
             app.update_tray();
+            app.sync_fuzzy_async();
             if updated_from.is_some() {
                 app.notice(&t("notice.updated.title"), &tf("notice.updated.text", &[&version()]), false);
             }
@@ -439,6 +447,7 @@ impl App {
         // A name that was being typed is dropped with the rest, and the list may have held its device back
         self.refresh_main();
         self.sync_gwolves_async();
+        self.sync_fuzzy_async();
         if let Some(view) = &self.main {
             gui::show_and_activate(&view.ui);
         }
@@ -473,6 +482,12 @@ impl App {
                 &self.gwolves_status,
                 self.gwolves_status_error,
             );
+            view.refresh_fuzzy(
+                providers::fuzzy_kb::cached_fuzzy_state(),
+                self.fuzzy_busy,
+                &self.fuzzy_status,
+                self.fuzzy_status_error,
+            );
         }
     }
 
@@ -481,6 +496,7 @@ impl App {
             m.refresh_now();
         }
         self.sync_gwolves_async();
+        self.sync_fuzzy_async();
     }
 
     fn refresh_gwolves_ui(&self) {
@@ -571,6 +587,62 @@ impl App {
         });
     }
 
+    fn refresh_fuzzy_ui(&self) {
+        if let Some(view) = &self.main {
+            view.refresh_fuzzy(
+                providers::fuzzy_kb::cached_fuzzy_state(),
+                self.fuzzy_busy,
+                &self.fuzzy_status,
+                self.fuzzy_status_error,
+            );
+        }
+    }
+
+    fn set_fuzzy_flash_status(&mut self, text: String, error: bool, millis: u64) {
+        self.fuzzy_status = text;
+        self.fuzzy_status_error = error;
+        self.refresh_fuzzy_ui();
+        self.fuzzy_status_timer.start(slint::TimerMode::SingleShot, Duration::from_millis(millis), || {
+            with_app(|app| {
+                app.fuzzy_status.clear();
+                app.fuzzy_status_error = false;
+                app.refresh_fuzzy_ui();
+            });
+        });
+    }
+
+    fn sync_fuzzy_async(&mut self) {
+        if self.fuzzy_busy {
+            return;
+        }
+        std::thread::spawn(|| {
+            let _ = providers::fuzzy_kb::read_fuzzy_state();
+            later(|app| {
+                app.refresh_fuzzy_ui();
+            });
+        });
+    }
+
+    pub fn set_fuzzy_profile(&mut self, index: i32) {
+        if self.fuzzy_busy || !(0..=3).contains(&index) {
+            return;
+        }
+        self.fuzzy_busy = true;
+        self.fuzzy_status.clear();
+        self.fuzzy_status_error = false;
+        self.refresh_fuzzy_ui();
+        std::thread::spawn(move || {
+            let result = providers::fuzzy_kb::set_fuzzy_profile(index as u8);
+            later(move |app| {
+                app.fuzzy_busy = false;
+                match result {
+                    Ok(_) => app.set_fuzzy_flash_status(t("gwolves.saved"), false, 1800),
+                    Err(()) => app.set_fuzzy_flash_status(t("fuzzy.error"), true, 3000),
+                }
+            });
+        });
+    }
+
     /// An automatic update waits while a window of the app is open, so it never vanishes from under the user.
     fn sync_window_open(&self) {
         if let Some(u) = &self.updates {
@@ -594,7 +666,7 @@ impl App {
     fn settings_changed(&mut self) {
         self.save_later();
         if let Some(u) = &self.updates {
-            u.set_auto_update(false);
+            u.set_auto_update(self.settings.auto_update);
         }
         self.update_tray();
         self.overlay.apply_settings(&self.settings);

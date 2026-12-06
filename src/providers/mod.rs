@@ -10,6 +10,7 @@ pub mod aula_mchose;
 pub mod barracuda;
 pub mod bluetooth;
 pub mod devices;
+pub mod fuzzy_kb;
 pub mod headset;
 pub mod logitech;
 pub mod nintendo;

@@ -428,6 +428,13 @@ static STRINGS: &[(&str, &str, &str, &str)] = &[
     ("gwolves.polling", "Частота опроса", "Polling rate", "回报率"),
     ("gwolves.asleep", "Мышь спит — подвиньте её и повторите", "Mouse is asleep — move it and try again", "鼠标未唤醒，移动后再试"),
     ("gwolves.saved", "Сохранено", "Applied", "已生效"),
+    // Velota Fuzzy 63 V2 keyboard quick controls
+    ("fuzzy.mode", "Профиль", "Profile", "板载配置"),
+    ("fuzzy.game", "Игровой режим", "Game mode", "游戏模式"),
+    ("fuzzy.daily", "Обычный режим", "Daily mode", "日常模式"),
+    ("fuzzy.wired", "Кабель", "Wired", "有线"),
+    ("fuzzy.profile_other", "Профиль {0}", "Profile {0}", "配置 {0}"),
+    ("fuzzy.error", "Не удалось переключить профиль", "Failed to switch profile", "切换失败，请检查键盘连接"),
 ];
 
 /// macOS: the texts that speak of Windows, in the words of a Mac, and the texts only the Mac app has.

@@ -83,13 +83,19 @@ impl MainView {
         view.ui.set_connected_devices(ModelRc::from(view.connected.clone()));
         view.ui.set_offline_devices(ModelRc::from(view.offline.clone()));
         view.ui.set_hidden_devices(ModelRc::from(view.hidden.clone()));
-        view.ui.set_version_text(format!("BatteryTray {} · G-Wolves", Version::current()).into());
+        view.ui.set_version_text(format!("BatteryTray {} · Custom", Version::current()).into());
         connect(&view.ui);
         view.refresh_gwolves(
             crate::providers::oem_mouse::cached_gwolves_state(),
             app.gwolves_busy,
             &app.gwolves_status,
             app.gwolves_status_error,
+        );
+        view.refresh_fuzzy(
+            crate::providers::fuzzy_kb::cached_fuzzy_state(),
+            app.fuzzy_busy,
+            &app.fuzzy_status,
+            app.fuzzy_status_error,
         );
         view._clock.start(slint::TimerMode::Repeated, Duration::from_secs(15), || {
             with_app(|app| app.refresh_main());
@@ -397,6 +403,33 @@ impl MainView {
         gw.set_status_text(status.into());
         gw.set_status_error(status_error);
     }
+
+    pub fn refresh_fuzzy(
+        &self,
+        state: crate::providers::fuzzy_kb::FuzzyState,
+        busy: bool,
+        status: &str,
+        status_error: bool,
+    ) {
+        let fz = self.ui.global::<gui::FuzzyCtrl>();
+        fz.set_connected(state.connected);
+        fz.set_profile(state.profile);
+        let mode = match state.profile {
+            0 => t("fuzzy.game"),
+            1 => t("fuzzy.daily"),
+            p if p >= 2 => loc::tf("fuzzy.profile_other", &[&(p + 1)]),
+            _ => String::new(),
+        };
+        let subtitle = if mode.is_empty() {
+            t("fuzzy.wired")
+        } else {
+            format!("{} · {mode}", t("fuzzy.wired"))
+        };
+        fz.set_subtitle(subtitle.into());
+        fz.set_busy(busy);
+        fz.set_status_text(status.into());
+        fz.set_status_error(status_error);
+    }
 }
 
 /// Brings a block of the list up to date row by row: a row that stays keeps its element (an open menu's anchor, a
@@ -652,6 +685,19 @@ fn connect(ui: &MainWindow) {
     ui.on_device_levels_reset(|id| {
         with_app(|a| a.edit(|s| s.reset_device_levels(&id)));
     });
+
+    let gw = ui.global::<gui::GwolvesCtrl>();
+    gw.on_toggle_competitive(|on| {
+        with_app(|a| a.set_gwolves_competitive(on));
+    });
+    gw.on_set_polling_rate(|hz| {
+        with_app(|a| a.set_gwolves_polling_rate(hz));
+    });
+
+    let fz = ui.global::<gui::FuzzyCtrl>();
+    fz.on_set_profile(|index| {
+        with_app(|a| a.set_fuzzy_profile(index));
+    });
     ui.on_device_kind_picked(|id, kind| {
         with_app(|a| a.pick_device_kind(&id, kind));
     });
@@ -679,14 +725,6 @@ fn connect(ui: &MainWindow) {
         slint::Timer::single_shot(Duration::ZERO, || {
             with_app(|a| a.refresh_main());
         });
-    });
-
-    let gw = ui.global::<gui::GwolvesCtrl>();
-    gw.on_toggle_competitive(|on| {
-        with_app(|a| a.set_gwolves_competitive(on));
-    });
-    gw.on_set_polling_rate(|hz| {
-        with_app(|a| a.set_gwolves_polling_rate(hz));
     });
 
     // Closing drops the window and everything it holds; it is built again the next time it opens. What is open in

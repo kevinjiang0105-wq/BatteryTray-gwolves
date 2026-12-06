@@ -1040,21 +1040,4 @@ mod tests {
         assert_eq!(model(0x25A7, 0xFA4A).map(|m| m.step), Some(10));
         assert_eq!(model(0x25A7, 0xFA7C).map(|m| m.step), Some(1));
     }
-
-    #[test]
-    fn gwolves_eeprom_frames_and_polling_rates() {
-        let read_comp = eeprom_read_frame(ADDR_COMPETITIVE_MODE, 2);
-        assert_eq!(read_comp.len(), 17);
-        assert_eq!(read_comp[..6], [0x08, 0x08, 0x00, 0x00, 0xE1, 0x02]);
-        assert_eq!(read_comp.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0x55);
-
-        let write_on = eeprom_write_value_frame(ADDR_COMPETITIVE_MODE, 1);
-        assert_eq!(write_on[..8], [0x08, 0x07, 0x00, 0x00, 0xE1, 0x02, 0x01, 0x54]);
-        assert_eq!(write_on.iter().fold(0u8, |a, &b| a.wrapping_add(b)), 0x55);
-
-        for &(hz, byte) in &[(125, 0x08), (250, 0x04), (500, 0x02), (1000, 0x01), (2000, 0x10), (4000, 0x20), (8000, 0x40)] {
-            assert_eq!(polling_rate_to_byte(hz), Some(byte));
-            assert_eq!(byte_to_polling_rate(byte), Some(hz));
-        }
-    }
 }

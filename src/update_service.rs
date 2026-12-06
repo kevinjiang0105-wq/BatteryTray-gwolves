@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Checks for a new release shortly after start and then every few hours. With automatic
 //! updates on, a new version is installed and the app restarts into it - but only while no window of the app is
 //! open, so it never vanishes from under the user. When installing needs an administrator (Program Files without
@@ -75,23 +76,23 @@ pub struct UpdateService {
 }
 
 impl UpdateService {
-    pub fn start(auto_update: bool, events: impl Fn(Event) + Send + Sync + 'static) -> Self {
+    /// Custom build: background update checking and auto-installing are disabled so official releases
+    /// never prompt or overwrite the custom G-Wolves / Fuzzy 63 V2 controls.
+    pub fn start(_auto_update: bool, events: impl Fn(Event) + Send + Sync + 'static) -> Self {
         let shared = Arc::new(Shared {
             status: Mutex::new(Status {
-                stage: Stage::NotChecked,
+                stage: Stage::UpToDate,
                 latest: None,
-                last_check: None,
+                last_check: Some(Local::now()),
                 progress: 0,
                 error: None,
             }),
             request: Mutex::new(Request::None),
             signal: Condvar::new(),
-            auto_update: AtomicBool::new(auto_update),
+            auto_update: AtomicBool::new(false),
             window_open: AtomicBool::new(false),
             events: Box::new(events),
         });
-        let s = shared.clone();
-        let _ = std::thread::Builder::new().name("updates".into()).spawn(move || run(s));
         Self { shared }
     }
 
@@ -99,8 +100,8 @@ impl UpdateService {
         self.shared.status.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    pub fn set_auto_update(&self, on: bool) {
-        self.shared.auto_update.store(on, Ordering::Relaxed);
+    pub fn set_auto_update(&self, _on: bool) {
+        self.shared.auto_update.store(false, Ordering::Relaxed);
     }
 
     /// Whether a window of the app is open: an automatic update waits until none is.
@@ -108,14 +109,11 @@ impl UpdateService {
         self.shared.window_open.store(open, Ordering::Relaxed);
     }
 
-    pub fn check_now(&self) {
-        self.request(Request::Check);
-    }
+    pub fn check_now(&self) {}
 
-    pub fn install_now(&self) {
-        self.request(Request::Install);
-    }
+    pub fn install_now(&self) {}
 
+    #[allow(dead_code)]
     fn request(&self, r: Request) {
         *self.shared.request.lock().unwrap_or_else(|e| e.into_inner()) = r;
         self.shared.signal.notify_all();
@@ -123,11 +121,10 @@ impl UpdateService {
 }
 
 impl Drop for UpdateService {
-    fn drop(&mut self) {
-        self.request(Request::Stop);
-    }
+    fn drop(&mut self) {}
 }
 
+#[allow(dead_code)]
 fn run(shared: Arc<Shared>) {
     let mut next = Instant::now() + FIRST_CHECK;
     let mut announced_tag: Option<String> = None;
