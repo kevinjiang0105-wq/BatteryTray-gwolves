@@ -86,14 +86,52 @@ pub fn set_fuzzy_profile(profile: u8) -> Result<FuzzyState, ()> {
     let _guard = FUZZY_IO_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let info = find_collection().ok_or(())?;
     let dev = HidDevice::open(&info).map_err(|_| ())?;
+    dev.flush();
     let req = [REPORT_ID, CMD_SET_VALUE, CUSTOM_ID, SUB_PROFILE, profile];
-    let _ = exchange(&dev, CMD_SET_VALUE, &req).ok_or(())?;
-    std::thread::sleep(Duration::from_millis(120));
-    let confirmed = query_profile(&dev).unwrap_or(profile as i32);
-    let s = FuzzyState { connected: true, profile: confirmed };
-    store_fuzzy_state(s);
-    log::write(&format!("Velota Fuzzy 63 V2: switched onboard profile -> {}", confirmed + 1));
-    Ok(s)
+    if !dev.write(&req, TIMEOUT_MS as u32).ok().unwrap_or(false) {
+        return Err(());
+    }
+
+    // Some profile switches (when switching to a different onboard slot) trigger a brief USB soft-reset (~65ms later)
+    // and re-enumeration (~0.5-1.5s). Wait briefly for either an immediate ACK or a disconnect, then release the old
+    // handle and poll until the keyboard is back online and reports the active profile.
+    let mut acked = false;
+    let ack_deadline = Instant::now() + Duration::from_millis(250);
+    while Instant::now() < ack_deadline {
+        let left = ack_deadline.saturating_duration_since(Instant::now()).as_millis().max(1) as u32;
+        match dev.read(left) {
+            Ok(Some(resp)) if resp.len() >= 5 && resp[1] == CMD_SET_VALUE && resp[2] == CUSTOM_ID && resp[3] == SUB_PROFILE => {
+                acked = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) | Err(_) => break,
+        }
+    }
+    drop(dev);
+
+    if acked {
+        std::thread::sleep(Duration::from_millis(120));
+    } else {
+        std::thread::sleep(Duration::from_millis(350));
+    }
+
+    let reconnect_deadline = Instant::now() + Duration::from_millis(3500);
+    while Instant::now() < reconnect_deadline {
+        if let Some(fresh_info) = find_collection() {
+            if let Ok(fresh_dev) = HidDevice::open(&fresh_info) {
+                if let Some(confirmed) = query_profile(&fresh_dev) {
+                    let s = FuzzyState { connected: true, profile: confirmed };
+                    store_fuzzy_state(s);
+                    log::write(&format!("Velota Fuzzy 63 V2: switched onboard profile -> {}", confirmed + 1));
+                    return Ok(s);
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    Err(())
 }
 
 #[cfg(test)]
