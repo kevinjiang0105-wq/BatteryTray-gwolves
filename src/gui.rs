@@ -428,13 +428,24 @@ unsafe fn work_area(monitor: windows::Win32::Graphics::Gdi::HMONITOR) -> RECT {
 }
 
 /// Opens a component's window and brings it to the front (the app was asked to by a click or a second launch).
-pub fn show_and_activate<C: ComponentHandle>(component: &C) {
+pub fn show_and_activate<C: ComponentHandle + 'static>(component: &C) {
     let _ = component.show();
     component.window().set_minimized(false);
     if let Some(hwnd) = hwnd(component.window()) {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
         }
+    } else {
+        let weak = component.as_weak();
+        slint::Timer::single_shot(std::time::Duration::ZERO, move || {
+            if let Some(c) = weak.upgrade() {
+                if let Some(hwnd) = hwnd(c.window()) {
+                    unsafe {
+                        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+                    }
+                }
+            }
+        });
     }
 }
 
