@@ -274,6 +274,7 @@ pub struct App {
     pub fuzzy_status: String,
     pub fuzzy_status_error: bool,
     fuzzy_status_timer: slint::Timer,
+    last_auto_closed: Option<Instant>,
     stopping: bool,
 }
 
@@ -362,6 +363,7 @@ impl App {
             fuzzy_status: String::new(),
             fuzzy_status_error: false,
             fuzzy_status_timer: slint::Timer::default(),
+            last_auto_closed: None,
             stopping: false,
         };
         APP.with(|cell| *cell.borrow_mut() = Some(app));
@@ -421,6 +423,14 @@ impl App {
         self.show_main(false);
     }
 
+    /// Tray icon / taskbar strip left click: opens the window unless a focus-loss auto-close just hid it.
+    pub fn open_from_tray(&mut self) {
+        if self.last_auto_closed.take().is_some_and(|t| t.elapsed() < Duration::from_millis(350)) {
+            return;
+        }
+        self.open();
+    }
+
     /// The tray menu's "Settings": the same, on the settings' first tab.
     pub fn open_settings(&mut self) {
         self.show_main(true);
@@ -430,6 +440,7 @@ impl App {
         if self.stopping {
             return;
         }
+        self.last_auto_closed = None;
         if self.main.is_none() {
             match MainView::open(self) {
                 Ok(view) => self.main = Some(view),
@@ -453,6 +464,13 @@ impl App {
         }
         self.sync_window_open();
         self.update_strip();
+    }
+
+    pub fn auto_close_main(&mut self) {
+        if self.main.is_some() {
+            self.last_auto_closed = Some(Instant::now());
+            self.close_main();
+        }
     }
 
     pub fn close_main(&mut self) {
@@ -1265,7 +1283,7 @@ impl App {
             // The strip says it from its own thread: both are done on this one
             let window = self.window.0 as isize;
             self.strip = Strip::new(move |action| match action {
-                strip::Action::Open => later(|app| app.open()),
+                strip::Action::Open => later(|app| app.open_from_tray()),
                 // The menu runs its own loop, with the app's state free: the app is told once it has closed
                 strip::Action::Menu => {
                     let _ = slint::invoke_from_event_loop(move || {
@@ -1486,7 +1504,7 @@ fn create_windows() -> windows::core::Result<(HWND, HWND)> {
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_APP_TRAY => match lparam.0 as u32 {
-            WM_LBUTTONUP => later(|app| app.open()),
+            WM_LBUTTONUP => later(|app| app.open_from_tray()),
             WM_RBUTTONUP | WM_CONTEXTMENU => {
                 let chosen = tray::show_menu(hwnd, false);
                 later(move |app| app.menu_chosen(chosen));

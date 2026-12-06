@@ -745,6 +745,7 @@ fn connect(ui: &MainWindow) {
     // the window runs later, from the event loop: Windows sends these also while the app is in the middle of
     // something, and a window callback reached then would find the app busy and be dropped
     let weak = ui.as_weak();
+    let saw_focus = std::rc::Rc::new(std::cell::Cell::new(false));
     ui.window().on_winit_window_event(move |_, event| {
         use winit::event::{ElementState, WindowEvent};
         use winit::keyboard::{Key, NamedKey};
@@ -753,14 +754,16 @@ fn connect(ui: &MainWindow) {
         match event {
             // Back in the window: the Sounds folder may have changed meanwhile (a file put there or deleted by hand)
             WindowEvent::Focused(true) => {
+                saw_focus.set(true);
                 slint::Timer::single_shot(Duration::ZERO, || {
                     with_app(|a| a.show_sounds());
                 });
                 EventResult::Propagate
             }
             // A menu, a list or a tooltip doesn't stay open in a window that lost the focus, and a name being typed
-            // is saved
+            // is saved. On the main devices screen (with no modal sub-dialog open), also collapse back to the tray.
             WindowEvent::Focused(false) => {
+                let was_focused = saw_focus.replace(false);
                 let weak = ui.as_weak();
                 slint::Timer::single_shot(Duration::ZERO, move || {
                     if let Some(ui) = weak.upgrade() {
@@ -768,6 +771,13 @@ fn connect(ui: &MainWindow) {
                         // (a grip being dragged) has to be told it is gone, or it eats the next click
                         ui.window().dispatch_event(slint::platform::WindowEvent::PointerExited);
                         ui.invoke_deactivated();
+                        if was_focused
+                            && ui.get_screen() == 0
+                            && ui.get_icon_dialog_id().is_empty()
+                            && !ui.get_admin_dialog()
+                        {
+                            with_app(|a| a.auto_close_main());
+                        }
                     }
                 });
                 EventResult::Propagate
